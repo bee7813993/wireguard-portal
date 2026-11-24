@@ -61,6 +61,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]]);
                 break;
 
+            case 'add_extra':
+                $extra = validate_port($body['extra_port'] ?? null);
+                $dest  = validate_dest_port($body['dest_port'] ?? null);
+                $mode  = validate_proxy_mode($body['proxy_mode'] ?? 'dnat');
+                $res   = WgManager::add_extra_port($port, $extra, $dest, $mode);
+                echo json_encode(['ok' => true, 'data' => $res + ['auto_apply' => get_setting('auto_apply') === '1']]);
+                break;
+
+            case 'remove_extra':
+                $extra = validate_port($body['extra_port'] ?? null);
+                $res   = WgManager::remove_extra_port($port, $extra);
+                echo json_encode(['ok' => true, 'data' => $res + ['auto_apply' => get_setting('auto_apply') === '1']]);
+                break;
+
             case 'delete':
                 if ($delete_mode === 'admin') {
                     http_response_code(403);
@@ -203,6 +217,41 @@ $prefill     = (int)($_GET['port'] ?? 0);
     </button>
     <div id="save-result"></div>
 
+    <!-- 追加ポート (使う人は少ないので、最初は閉じておく) -->
+    <details class="extra-box" id="extra-box" hidden>
+      <summary>追加ポート <span class="extra-count" id="extra-count"></span></summary>
+      <div class="extra-body">
+        <p class="mode-note" style="margin-top:0">
+          同じトンネルで、ほかのポートも公開できます (同じ PC の別のポートへ転送します)。
+          鍵は変わらないので、WireGuard の設定ファイルを入れ直す必要はありません。
+          <?php if (!$auto_apply): ?><br>※ 自動適用が無効のため、管理者がサーバーへ反映するまで変更は有効になりません。<?php endif; ?>
+        </p>
+        <ul class="extra-list" id="extra-list"></ul>
+        <div id="extra-add">
+          <div class="input-group">
+            <div class="input-wrap">
+              <label>公開ポート</label>
+              <input type="number" id="extra-port-input" min="1024" max="65535" autocomplete="off" placeholder="11091">
+            </div>
+            <div class="input-wrap">
+              <label>転送先ポート (PC 側)</label>
+              <input type="number" id="extra-dest-input" min="1" max="65535" autocomplete="off"
+                     value="<?= (int)(get_setting('default_dest_port') ?: 80) ?>">
+            </div>
+          </div>
+          <div class="mode-group" style="margin-bottom:1rem">
+            <label class="mode-opt"><input type="radio" name="extra_mode" value="dnat" checked> HTTP</label>
+            <label class="mode-opt<?= $https_ready ? '' : ' disabled' ?>">
+              <input type="radio" name="extra_mode" value="https" <?= $https_ready ? '' : 'disabled' ?>> HTTPS
+            </label>
+          </div>
+          <button class="dl-btn" style="margin-top:0" id="extra-add-btn" onclick="doAddExtra()">＋ 追加する</button>
+        </div>
+        <p class="mode-note" id="extra-full" hidden style="margin-bottom:0"></p>
+        <div id="extra-result"></div>
+      </div>
+    </details>
+
     <div class="section-head">クライアント設定 (WireGuard)</div>
     <p class="mode-note" style="margin-top:0">発行時と同じ設定ファイルをもう一度取得できます。</p>
     <button class="dl-btn" style="margin-top:0" onclick="doConf()">設定を表示する</button>
@@ -255,6 +304,7 @@ async function api(action, extra = {}) {
 }
 
 function showInfo(d) {
+  cur.extraCount = (d.extra_ports || []).length;
   document.getElementById('i-port').textContent = d.port;
   document.getElementById('i-owner').textContent = d.owner_name || '(未登録)';
   document.getElementById('owner-input').value = d.owner_name;
@@ -282,6 +332,94 @@ function showInfo(d) {
   const radio = document.querySelector(`input[name="proxy_mode"][value="${d.proxy_mode}"]`);
   if (radio) radio.checked = true;
   document.getElementById('dest-port-input').value = d.dest_port;
+  showExtras(d);
+}
+
+// ---- 追加ポート -------------------------------------------
+function showExtras(d) {
+  const list = d.extra_ports || [];
+  const max  = d.extra_max || 0;
+  // 上限 0 (管理者が無効) で 1 つもなければ出さない
+  document.getElementById('extra-box').hidden = max === 0 && list.length === 0;
+  document.getElementById('extra-count').textContent = list.length ? `(${list.length})` : '';
+
+  const ul = document.getElementById('extra-list');
+  ul.innerHTML = '';
+  ul.hidden = list.length === 0;
+  list.forEach(x => {
+    const li = document.createElement('li');
+    const a  = document.createElement('a');
+    a.href = x.public_url; a.textContent = x.public_url; a.className = 'sub-link';
+    a.target = '_blank'; a.rel = 'noopener';
+    const meta = document.createElement('span');
+    meta.className = 'extra-meta';
+    meta.innerHTML = (x.proxy_mode === 'https' ? '<span class="mode-badge https">HTTPS</span>' : '<span class="mode-badge">HTTP</span>')
+      + ` → PC のポート ${x.dest_port}`;
+    const del = document.createElement('button');
+    del.type = 'button'; del.className = 'mini-btn plain'; del.textContent = '削除';
+    del.onclick = () => doRemoveExtra(x.port, del);
+    const text = document.createElement('div');
+    text.className = 'extra-text';
+    text.append(a, meta);
+    li.append(text, del);
+    ul.appendChild(li);
+  });
+
+  const full = list.length >= max;
+  document.getElementById('extra-add').hidden = full;
+  const fullEl = document.getElementById('extra-full');
+  fullEl.hidden = !full;
+  fullEl.textContent = max === 0
+    ? '追加ポートは管理者が無効にしているため、新しく足せません (今あるものは削除できます)。'
+    : `追加ポートは 1 つのトンネルにつき ${max} 個までです。`;
+}
+
+function extraResultHtml(d, okText) {
+  if (d.applied) return applyHtml(d.applied);
+  return `<div class="del-ok">${okText}${d.auto_apply ? '' : ' 管理者がサーバーへ反映すると有効になります。'}</div>`;
+}
+
+async function doAddExtra() {
+  const resultEl = document.getElementById('extra-result');
+  const btn  = document.getElementById('extra-add-btn');
+  const port = parseInt(document.getElementById('extra-port-input').value, 10);
+  const dest = parseInt(document.getElementById('extra-dest-input').value, 10);
+  const mode = (document.querySelector('input[name="extra_mode"]:checked') || {}).value || 'dnat';
+  resultEl.innerHTML = '';
+  if (!port || port < 1024 || port > 65535) {
+    resultEl.innerHTML = '<div class="del-err">公開ポートは 1024〜65535 の範囲で入力してください。</div>';
+    return;
+  }
+  if (!dest || dest < 1 || dest > 65535) {
+    resultEl.innerHTML = '<div class="del-err">転送先ポートは 1〜65535 の範囲で入力してください。</div>';
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const d = await api('add_extra', { extra_port: port, dest_port: dest, proxy_mode: mode });
+    showInfo(d.info);
+    resultEl.innerHTML = extraResultHtml(d, `ポート ${port} を追加しました。`);
+    if (!d.applied || d.applied.success) document.getElementById('extra-port-input').value = '';
+  } catch (e) {
+    resultEl.innerHTML = `<div class="del-err">${escHtml(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doRemoveExtra(port, btn) {
+  if (!confirm(`追加ポート ${port} を削除しますか？`)) return;
+  const resultEl = document.getElementById('extra-result');
+  resultEl.innerHTML = '';
+  btn.disabled = true;
+  try {
+    const d = await api('remove_extra', { extra_port: port });
+    showInfo(d.info);
+    resultEl.innerHTML = extraResultHtml(d, `ポート ${port} を削除しました。`);
+  } catch (e) {
+    resultEl.innerHTML = `<div class="del-err">${escHtml(e.message)}</div>`;
+    btn.disabled = false;
+  }
 }
 
 function applyHtml(applied) {
@@ -338,7 +476,8 @@ function doClose() {
   document.getElementById('token-input').value = '';
   document.getElementById('conf-area').style.display = 'none';
   document.getElementById('save-btn').disabled = false;
-  ['save-result', 'del-result'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = ''; });
+  ['save-result', 'del-result', 'extra-result'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = ''; });
+  document.getElementById('extra-box').open = false;
   document.getElementById('manage-card').style.display = 'none';
   document.getElementById('auth-card').style.display = 'block';
 }
@@ -416,7 +555,8 @@ function copyBlock(id) {
 }
 
 async function doDelete() {
-  if (!confirm(`ポート ${cur.port} の設定を削除しますか？\nこの操作は元に戻せません。`)) return;
+  const extraNote = cur.extraCount ? `\n追加ポート (${cur.extraCount} 個) も一緒に削除されます。` : '';
+  if (!confirm(`ポート ${cur.port} の設定を削除しますか？${extraNote}\nこの操作は元に戻せません。`)) return;
   const resultEl = document.getElementById('del-result');
   const btn   = document.getElementById('del-btn');
   const label = document.getElementById('del-label');
