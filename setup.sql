@@ -16,6 +16,17 @@ CREATE TABLE IF NOT EXISTS wg_configs (
     updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 追加ポート (1 本のトンネルで公開するほかのポート。転送先は同じ PC)
+CREATE TABLE IF NOT EXISTS wg_extra_ports (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    config_id   INTEGER NOT NULL,
+    port        INTEGER NOT NULL UNIQUE,
+    dest_port   INTEGER NOT NULL DEFAULT 80,
+    proxy_mode  TEXT    NOT NULL DEFAULT 'dnat',
+    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS wg_extra_ports_config ON wg_extra_ports (config_id);
+
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

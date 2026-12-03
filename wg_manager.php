@@ -135,33 +135,53 @@ class WgManager {
             "ip6tables -t nat -D POSTROUTING -o {$iface} {$cmt} -j MASQUERADE",
         ];
 
+        $extras = self::extra_ports_by_config();
+
         $peer_blocks = '';
+        $forwarded   = [];  // 同じ転送先の FORWARD は 1 つにまとめる (主ポートと追加ポートで重なる)
         foreach ($rows as $row) {
             [$client_ip, $client_ip6] = self::client_addrs((int)$row['id']);
-            $port       = (int)$row['port'];
-            $dest       = (int)($row['dest_port'] ?? 0) ?: 80;
 
             // WireGuardは両方のアドレスを許可
             $peer_blocks .= "\n[Peer]\n"
                          .  "PublicKey = {$row['client_pub']}\n"
                          .  "AllowedIPs = {$client_ip}/32, {$client_ip6}/128\n";
 
-            if (($row['proxy_mode'] ?? 'dnat') === 'https') continue;
+            // 主ポートと追加ポート。転送先はどれも同じ PC
+            $ports = array_merge([$row], $extras[(int)$row['id']] ?? []);
+            foreach ($ports as $p) {
+                if (($p['proxy_mode'] ?? 'dnat') === 'https') continue;
+                $port = (int)$p['port'];
+                $dest = (int)($p['dest_port'] ?? 0) ?: 80;
 
-            // IPv4 ルール
-            $up_lines[]   = "iptables -t nat -A PREROUTING -i {$nic} -p tcp --dport {$port} {$cmt} -j DNAT --to-destination {$client_ip}:{$dest}";
-            $up_lines[]   = "iptables -A FORWARD -p tcp -d {$client_ip} --dport {$dest} {$cmt} -j ACCEPT";
-            $down_lines[] = "iptables -t nat -D PREROUTING -i {$nic} -p tcp --dport {$port} {$cmt} -j DNAT --to-destination {$client_ip}:{$dest}";
-            $down_lines[] = "iptables -D FORWARD -p tcp -d {$client_ip} --dport {$dest} {$cmt} -j ACCEPT";
+                // IPv4 ルール
+                $up_lines[]   = "iptables -t nat -A PREROUTING -i {$nic} -p tcp --dport {$port} {$cmt} -j DNAT --to-destination {$client_ip}:{$dest}";
+                $down_lines[] = "iptables -t nat -D PREROUTING -i {$nic} -p tcp --dport {$port} {$cmt} -j DNAT --to-destination {$client_ip}:{$dest}";
+                // IPv6 ルール
+                $up_lines[]   = "ip6tables -t nat -A PREROUTING -i {$nic} -p tcp --dport {$port} {$cmt} -j DNAT --to-destination [{$client_ip6}]:{$dest}";
+                $down_lines[] = "ip6tables -t nat -D PREROUTING -i {$nic} -p tcp --dport {$port} {$cmt} -j DNAT --to-destination [{$client_ip6}]:{$dest}";
 
-            // IPv6 ルール
-            $up_lines[]   = "ip6tables -t nat -A PREROUTING -i {$nic} -p tcp --dport {$port} {$cmt} -j DNAT --to-destination [{$client_ip6}]:{$dest}";
-            $up_lines[]   = "ip6tables -A FORWARD -p tcp -d {$client_ip6} --dport {$dest} {$cmt} -j ACCEPT";
-            $down_lines[] = "ip6tables -t nat -D PREROUTING -i {$nic} -p tcp --dport {$port} {$cmt} -j DNAT --to-destination [{$client_ip6}]:{$dest}";
-            $down_lines[] = "ip6tables -D FORWARD -p tcp -d {$client_ip6} --dport {$dest} {$cmt} -j ACCEPT";
+                if (isset($forwarded["{$client_ip}:{$dest}"])) continue;
+                $forwarded["{$client_ip}:{$dest}"] = true;
+                $up_lines[]   = "iptables -A FORWARD -p tcp -d {$client_ip} --dport {$dest} {$cmt} -j ACCEPT";
+                $down_lines[] = "iptables -D FORWARD -p tcp -d {$client_ip} --dport {$dest} {$cmt} -j ACCEPT";
+                $up_lines[]   = "ip6tables -A FORWARD -p tcp -d {$client_ip6} --dport {$dest} {$cmt} -j ACCEPT";
+                $down_lines[] = "ip6tables -D FORWARD -p tcp -d {$client_ip6} --dport {$dest} {$cmt} -j ACCEPT";
+            }
         }
 
         return [$up_lines, $down_lines, $peer_blocks];
+    }
+
+    // ---- 追加ポートを config_id ごとにまとめる -------------
+    // 戻り値: [config_id => [['port' =>, 'dest_port' =>, 'proxy_mode' =>], ...]] (ポート順)
+    private static function extra_ports_by_config(): array {
+        $rows = get_db()->query(
+            "SELECT config_id, port, dest_port, proxy_mode FROM wg_extra_ports ORDER BY port ASC"
+        )->fetchAll();
+        $by = [];
+        foreach ($rows as $r) $by[(int)$r['config_id']][] = $r;
+        return $by;
     }
 
     // ---- VPS サーバー用 wg.conf 生成 (単一ポート・後方互換) ---
@@ -723,8 +743,12 @@ class WgManager {
 
     // ---- DB の https ポートから [ファイル名 => 内容] を作る --
     public static function build_nginx_confs(): array {
+        // 主ポートと追加ポートの両方 (id は転送先の PC を決めるトンネルの id)
         $rows = get_db()->query(
-            "SELECT id, port, dest_port FROM wg_configs WHERE proxy_mode = 'https' ORDER BY port ASC"
+            "SELECT id, port, dest_port FROM wg_configs WHERE proxy_mode = 'https'
+             UNION ALL
+             SELECT config_id, port, dest_port FROM wg_extra_ports WHERE proxy_mode = 'https'
+             ORDER BY port ASC"
         )->fetchAll();
 
         $files = [];
@@ -882,7 +906,105 @@ class WgManager {
             'updated_at' => db_time($row['updated_at'], 'Y-m-d H:i:s'),
             // お試し用ポートの削除予定 (期限がなければ null)
             'expires_at' => $row['expires_at'] ? db_time($row['expires_at']) : null,
+            'extra_ports' => self::extra_ports((int)$row['id']),
+            'extra_max'   => extra_ports_max(),
         ];
+    }
+
+    // ---- トンネルの追加ポート一覧 (表示用、ポート順) --------
+    public static function extra_ports(int $config_id): array {
+        $stmt = get_db()->prepare("SELECT port, dest_port, proxy_mode FROM wg_extra_ports WHERE config_id = ? ORDER BY port ASC");
+        $stmt->execute([$config_id]);
+        $list = [];
+        foreach ($stmt->fetchAll() as $r) {
+            $mode   = $r['proxy_mode'] ?: 'dnat';
+            $list[] = [
+                'port'       => (int)$r['port'],
+                'dest_port'  => (int)$r['dest_port'] ?: 80,
+                'proxy_mode' => $mode,
+                'public_url' => self::public_url((int)$r['port'], $mode),
+            ];
+        }
+        return $list;
+    }
+
+    // ---- 追加ポートを足す ---------------------------------
+    // $port は主ポート、$extra_port が足すポート。
+    // $by_admin なら数の上限を見ない (ほかの制限は利用者と同じ)。
+    // 戻り値: ['applied' => 自動適用の結果 or null, 'info' => port_info]
+    public static function add_extra_port(int $port, int $extra_port, int $dest_port, string $mode, bool $by_admin = false): array {
+        $row = self::find_row($port);
+        if (!$row) {
+            throw new InvalidArgumentException("ポート {$port} は登録されていません。");
+        }
+        $mode = validate_proxy_mode($mode);
+        self::assert_mode_usable($mode);
+
+        $config_id = (int)$row['id'];
+        if (!$by_admin) {
+            $max = extra_ports_max();
+            if ($max === 0) {
+                throw new InvalidArgumentException('追加ポートは管理者が有効にしていないため使えません。');
+            }
+            if (count(self::extra_ports($config_id)) >= $max) {
+                throw new InvalidArgumentException("追加ポートは 1 つのトンネルにつき {$max} 個までです。");
+            }
+        }
+        // 許可・禁止リスト、使用中、予約ポート、ほかで使われていないか、お試し用でないか
+        assert_port_allowed($extra_port, true);
+
+        $db = get_db();
+        $db->prepare("INSERT INTO wg_extra_ports (config_id, port, dest_port, proxy_mode) VALUES (?, ?, ?, ?)")
+           ->execute([$config_id, $extra_port, $dest_port, $mode]);
+        $db->prepare("UPDATE wg_configs SET updated_at = CURRENT_TIMESTAMP WHERE id = ?")->execute([$config_id]);
+        write_log('INFO', "ポート {$port} に追加ポート {$extra_port} を追加しました (方式 {$mode}, 転送先 {$dest_port})"
+                        . ($by_admin ? ' (管理者)' : ''));
+
+        $applied = null;
+        if (get_setting('auto_apply') === '1') {
+            // HTTPS なら nginx が待ち受けてから。HTTP なら iptables を足すだけ (ピアは変わらない)
+            $applied = self::apply_all(true, false);
+            if (!$applied['success']) {
+                $db->prepare("DELETE FROM wg_extra_ports WHERE port = ?")->execute([$extra_port]);
+                self::apply_all(false, false);
+                write_log('ERROR', "追加ポート {$extra_port} を反映できなかったため取り消しました: " . $applied['output']);
+            }
+        }
+        return ['applied' => $applied, 'info' => self::port_info($port)];
+    }
+
+    // ---- 追加ポートを外す ---------------------------------
+    // $port (主ポート) の追加ポートでなければ例外。
+    // 戻り値: ['applied' => 自動適用の結果 or null, 'info' => port_info]
+    public static function remove_extra_port(int $port, int $extra_port, bool $by_admin = false): array {
+        $row = self::find_row($port);
+        if (!$row) {
+            throw new InvalidArgumentException("ポート {$port} は登録されていません。");
+        }
+        $db   = get_db();
+        $stmt = $db->prepare("SELECT * FROM wg_extra_ports WHERE port = ? AND config_id = ?");
+        $stmt->execute([$extra_port, (int)$row['id']]);
+        $extra = $stmt->fetch();
+        if (!$extra) {
+            throw new InvalidArgumentException("ポート {$extra_port} はポート {$port} の追加ポートではありません。");
+        }
+
+        $db->prepare("DELETE FROM wg_extra_ports WHERE id = ?")->execute([(int)$extra['id']]);
+        $db->prepare("UPDATE wg_configs SET updated_at = CURRENT_TIMESTAMP WHERE id = ?")->execute([(int)$row['id']]);
+        write_log('INFO', "ポート {$port} の追加ポート {$extra_port} を削除しました" . ($by_admin ? ' (管理者)' : ''));
+
+        $applied = null;
+        if (get_setting('auto_apply') === '1') {
+            // DNAT を外してから nginx を外す
+            $applied = self::apply_all(false, false);
+            if (!$applied['success']) {
+                $db->prepare("INSERT INTO wg_extra_ports (config_id, port, dest_port, proxy_mode, created_at) VALUES (?, ?, ?, ?, ?)")
+                   ->execute([(int)$extra['config_id'], (int)$extra['port'], (int)$extra['dest_port'], $extra['proxy_mode'], $extra['created_at']]);
+                self::apply_all(true, false);
+                write_log('ERROR', "追加ポート {$extra_port} の削除を反映できなかったため元に戻しました: " . $applied['output']);
+            }
+        }
+        return ['applied' => $applied, 'info' => self::port_info($port)];
     }
 
     // ---- 登録者の名前を変更 (サーバーへの反映は不要) -------
@@ -956,9 +1078,15 @@ class WgManager {
 
     // ---- ポートの削除 -------------------------------------
     // 見つからなければ null。見つかれば ['applied' => 自動適用の結果 or null]
+    // 追加ポートも一緒に消す
     public static function remove(int $port): ?array {
-        if (!self::find_row($port)) return null;
-        get_db()->prepare("DELETE FROM wg_configs WHERE port = ?")->execute([$port]);
+        $row = self::find_row($port);
+        if (!$row) return null;
+        $db = get_db();
+        $db->beginTransaction();
+        $db->prepare("DELETE FROM wg_extra_ports WHERE config_id = ?")->execute([(int)$row['id']]);
+        $db->prepare("DELETE FROM wg_configs WHERE id = ?")->execute([(int)$row['id']]);
+        $db->commit();
 
         $applied = null;
         if (get_setting('auto_apply') === '1') {
@@ -991,7 +1119,10 @@ class WgManager {
             $ports = array_map('intval', $db->query($sql)->fetchAll(PDO::FETCH_COLUMN));
             if (!$ports) return [];
             $in = implode(',', array_fill(0, count($ports), '?'));
+            $db->beginTransaction();
+            $db->prepare("DELETE FROM wg_extra_ports WHERE config_id IN (SELECT id FROM wg_configs WHERE port IN ({$in}))")->execute($ports);
             $db->prepare("DELETE FROM wg_configs WHERE port IN ({$in})")->execute($ports);
+            $db->commit();
             write_log('INFO', 'お試し用ポートの期限が切れたため削除しました: ' . implode(', ', $ports));
 
             if (get_setting('auto_apply') === '1') {

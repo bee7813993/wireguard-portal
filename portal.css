@@ -478,3 +478,28 @@ footer a:hover { color: var(--accent); }
 .info-list dd { font-family: var(--mono); word-break: break-all; }
 .section-head { font-family: var(--mono); font-size: 12px; font-weight: 500; color: var(--text); margin: 1.5rem 0 .75rem; padding-top: 1.25rem; border-top: 1px solid var(--border); }
 .sub-link { color: var(--accent2); }
+
+/* ---- Extra ports (manage) ---- */
+.extra-box { margin-top: 1.5rem; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); }
+.extra-box > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 11px 16px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+  border-radius: 9px;
+}
+.extra-box > summary::-webkit-details-marker { display: none; }
+.extra-box > summary::before { content: '▸'; display: inline-block; transition: transform .15s; }
+.extra-box[open] > summary::before { transform: rotate(90deg); }
+.extra-box > summary:hover { background: #f3f7fa; color: var(--text); }
+.extra-body { padding: 4px 16px 16px; }
+.extra-list { list-style: none; display: flex; flex-direction: column; gap: 8px; margin-bottom: 1rem; }
+.extra-list[hidden] { display: none; }
+.extra-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
+.extra-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.extra-meta { color: var(--muted); font-size: 11px; }

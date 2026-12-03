@@ -153,6 +153,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'set_m
     }
 }
 
+// ---- 追加ポートの追加・削除 (管理者は数の上限を見ない) ----
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['action'] ?? '', ['add_extra', 'remove_extra'], true)) {
+    $extra_owner = (int)($_POST['extra_owner'] ?? 0);
+    try {
+        $extra_port = validate_port($_POST['extra_port'] ?? null);
+        if ($_POST['action'] === 'add_extra') {
+            $res  = WgManager::add_extra_port(
+                $extra_owner, $extra_port,
+                validate_dest_port($_POST['extra_dest'] ?? null),
+                (string)($_POST['extra_mode'] ?? 'dnat'),
+                true
+            );
+            $done = "ポート {$extra_owner} に追加ポート {$extra_port} を追加しました";
+            $undo = "追加ポート {$extra_port} をサーバーへ反映できなかったため、取り消しました: ";
+        } else {
+            $res  = WgManager::remove_extra_port($extra_owner, $extra_port, true);
+            $done = "ポート {$extra_owner} の追加ポート {$extra_port} を削除しました";
+            $undo = "追加ポート {$extra_port} の削除をサーバーへ反映できなかったため、元に戻しました: ";
+        }
+        if ($res['applied'] === null) {
+            $success = "{$done} (自動適用が無効のため未反映です)。";
+        } elseif ($res['applied']['success']) {
+            $success = "{$done}。サーバーへ反映しました。";
+        } else {
+            $error = $undo . $res['applied']['output'];
+        }
+    } catch (InvalidArgumentException $e) {
+        $error = $e->getMessage();
+    }
+}
+
 // ---- 登録者の名前の変更 ----------------------------------
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'set_owner') {
     $owner_port = (int)($_POST['owner_port'] ?? 0);
@@ -206,6 +237,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'save_
         } catch (InvalidArgumentException $e) {
             $save_errors[]               = $e->getMessage();
             $invalid_specs['client_mtu'] = trim($_POST['client_mtu']);
+        }
+    }
+    // 追加ポートの上限 (1 トンネルあたり)
+    if (isset($_POST['extra_ports_max'])) {
+        try {
+            set_setting('extra_ports_max', validate_extra_ports_max($_POST['extra_ports_max']));
+        } catch (InvalidArgumentException $e) {
+            $save_errors[]                    = $e->getMessage();
+            $invalid_specs['extra_ports_max'] = trim($_POST['extra_ports_max']);
         }
     }
     // ポート制限リスト: 書式を検証してから保存
@@ -302,6 +342,7 @@ $cfg = [
     'trial_hours'   => $invalid_specs['trial_hours'] ?? (get_setting('trial_hours') ?: '24'),
     'default_dest_port' => $invalid_specs['default_dest_port'] ?? (get_setting('default_dest_port') ?: '80'),
     'client_mtu'        => $invalid_specs['client_mtu'] ?? get_setting('client_mtu'),
+    'extra_ports_max'   => $invalid_specs['extra_ports_max'] ?? (string)extra_ports_max(),
     'default_proxy_mode' => get_setting('default_proxy_mode') ?: 'dnat',
     'https_host'     => $invalid_specs['https_host']     ?? get_setting('https_host'),
     'https_cert'     => $invalid_specs['https_cert']     ?? get_setting('https_cert'),
@@ -317,7 +358,7 @@ if ($listening_ports !== null) sort($listening_ports);
 
 // ---- 発行済みポート一覧 -----------------------------------
 // 並べ替えは画面側で行う (初期表示は最終更新の新しい順)
-$rows = get_db()->query("SELECT port, dest_port, proxy_mode, owner_name, client_pub, delete_token, expires_at, last_handshake, created_at, updated_at FROM wg_configs ORDER BY updated_at DESC")->fetchAll();
+$rows = get_db()->query("SELECT id, port, dest_port, proxy_mode, owner_name, client_pub, delete_token, expires_at, last_handshake, created_at, updated_at FROM wg_configs ORDER BY updated_at DESC")->fetchAll();
 $https_ready = WgManager::https_ready();
 
 // ---- 最終接続 (WireGuard の最終ハンドシェイク) -------------
@@ -397,6 +438,14 @@ th[aria-sort=ascending] .sort-btn,th[aria-sort=descending] .sort-btn{color:var(-
 th[aria-sort=ascending] .sort-mark,th[aria-sort=descending] .sort-mark{color:var(--accent)}
 .trial-tag{display:inline-flex;flex-direction:column;line-height:1.35;padding:2px 7px;background:#fffbeb;border:1px solid #fde68a;border-radius:5px;color:#92400e;font-size:11px}
 .port-badge{display:inline-block;padding:3px 11px;background:#d1fae5;color:#065f46;border-radius:5px;font-size:11px;font-weight:500}
+.extra-row{display:flex;align-items:center;gap:2px;font-size:11px;color:#065f46}
+.extra-row .icon-btn{width:20px;height:20px;font-size:11px}
+.extra-dest{color:var(--muted)}
+.extra-add summary{cursor:pointer;font-size:11px;color:var(--accent2);list-style:none}
+.extra-add summary::-webkit-details-marker{display:none}
+.extra-add-form{display:flex;gap:4px;align-items:center;margin-top:5px}
+.extra-add-form input,.extra-add-form select{width:auto;padding:3px 6px;font-size:11px;border-radius:6px}
+.extra-add-form input[type=number]{width:6.5em}
 .no-rows{text-align:center;padding:2rem;color:var(--muted);font-family:var(--mono);font-size:13px}
 .del-btn{padding:4px 13px;background:transparent;border:1px solid #fca5a5;border-radius:5px;color:var(--err);font-family:var(--mono);font-size:11px;cursor:pointer;transition:background .12s,border-color .12s;white-space:nowrap}
 .del-btn:hover{background:#fef2f2;border-color:var(--err)}
@@ -583,6 +632,11 @@ th[aria-sort=ascending] .sort-mark,th[aria-sort=descending] .sort-mark{color:var
           <div class="desc">指定すると、このリストのポートのみ設定生成を許可します (例: 11000-12000)。空欄なら制限なし。基本範囲 (1024〜65535) と組み合わせて適用されるため 1024 以上を含める必要があります。禁止ポートより優先度は低く、両方に該当する場合は禁止されます。</div>
           <input type="text" name="allowed_ports" value="<?= htmlspecialchars($cfg['allowed_ports']) ?>" placeholder="11000-12000">
         </div>
+        <div class="field">
+          <label>追加ポートの上限 (1 トンネルあたり)</label>
+          <div class="desc">利用者が設定変更画面の「追加ポート」から、1 本のトンネルに足せるポートの数 (0〜<?= EXTRA_PORTS_LIMIT ?>)。0 にすると利用者は新しく足せなくなります (今ある追加ポートの削除はできます)。追加ポートにも上の制限 (使用中・禁止・許可) がかかり、お試し用ポートは使えません。管理者はポート一覧から上限に関係なく足せます</div>
+          <input type="number" name="extra_ports_max" value="<?= htmlspecialchars($cfg['extra_ports_max']) ?>" min="0" max="<?= EXTRA_PORTS_LIMIT ?>" placeholder="5">
+        </div>
 
         <div class="divider"></div>
         <div class="section-title" style="margin-bottom:.5rem">お試し用ポート</div>
@@ -702,7 +756,35 @@ echo 'ip6table_nat' | sudo tee -a /etc/modules</code>
           <?php foreach ($rows as $r): ?>
           <tr>
             <?php $is_https = ($r['proxy_mode'] ?? 'dnat') === 'https'; ?>
-            <td data-v="<?= (int)$r['port'] ?>"><span class="port-badge" title="クライアント公開鍵: <?= htmlspecialchars($r['client_pub']) ?>"><?= (int)$r['port'] ?></span></td>
+            <?php $extras = WgManager::extra_ports((int)$r['id']); ?>
+            <td data-v="<?= (int)$r['port'] ?>">
+              <div class="cell-stack">
+                <span class="port-badge" title="クライアント公開鍵: <?= htmlspecialchars($r['client_pub']) ?>"><?= (int)$r['port'] ?></span>
+                <?php foreach ($extras as $x): ?>
+                <form method="post" class="extra-row" onsubmit="return confirm('ポート <?= (int)$r['port'] ?> の追加ポート <?= $x['port'] ?> を削除しますか？')">
+                  <input type="hidden" name="action" value="remove_extra">
+                  <input type="hidden" name="extra_owner" value="<?= (int)$r['port'] ?>">
+                  <input type="hidden" name="extra_port" value="<?= $x['port'] ?>">
+                  <span title="追加ポート: <?= PROXY_MODES[$x['proxy_mode']] ?? 'HTTP' ?> → PC のポート <?= $x['dest_port'] ?>">+<?= $x['port'] ?> <span class="extra-dest"><?= $x['proxy_mode'] === 'https' ? 'HTTPS' : 'HTTP' ?> :<?= $x['dest_port'] ?></span></span>
+                  <button type="submit" class="icon-btn" title="追加ポート <?= $x['port'] ?> を削除" aria-label="追加ポート <?= $x['port'] ?> を削除">✕</button>
+                </form>
+                <?php endforeach; ?>
+                <details class="extra-add">
+                  <summary>＋ 追加ポート</summary>
+                  <form method="post" class="extra-add-form">
+                    <input type="hidden" name="action" value="add_extra">
+                    <input type="hidden" name="extra_owner" value="<?= (int)$r['port'] ?>">
+                    <input type="number" name="extra_port" min="1024" max="65535" placeholder="公開" required title="公開ポート">
+                    <input type="number" name="extra_dest" min="1" max="65535" value="<?= (int)$cfg['default_dest_port'] ?: 80 ?>" required title="転送先ポート (PC 側)">
+                    <select name="extra_mode" title="公開方式">
+                      <option value="dnat">HTTP</option>
+                      <option value="https" <?= $https_ready ? '' : 'disabled' ?>>HTTPS</option>
+                    </select>
+                    <button type="submit" class="conf-btn">追加</button>
+                  </form>
+                </details>
+              </div>
+            </td>
             <?php $owner = (string)($r['owner_name'] ?? ''); ?>
             <td data-v="<?= htmlspecialchars($owner) ?>">
               <form method="post" class="name-edit">
@@ -754,7 +836,7 @@ echo 'ip6table_nat' | sudo tee -a /etc/modules</code>
               </form>
               <div class="cell-row">
               <button class="conf-btn" onclick="showClientConf(<?= (int)$r['port'] ?>)">設定を表示</button>
-              <form method="post" onsubmit="return confirm('ポート <?= (int)$r['port'] ?> を削除しますか？\nこの操作は元に戻せません。')">
+              <form method="post" onsubmit="return confirm('ポート <?= (int)$r['port'] ?> を削除しますか？<?= $extras ? '\n追加ポート (' . count($extras) . ' 個) も一緒に削除されます。' : '' ?>\nこの操作は元に戻せません。')">
                 <input type="hidden" name="action" value="delete_port">
                 <input type="hidden" name="del_port" value="<?= (int)$r['port'] ?>">
                 <button type="submit" class="del-btn">削除</button>

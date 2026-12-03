@@ -44,6 +44,18 @@ function get_db(): PDO {
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        -- 追加ポート: 1 本のトンネル (wg_configs の 1 行) で公開するほかのポート。
+        -- 転送先は同じ PC (トンネル内の同じ IP)。ピアは増えない。
+        -- port は wg_configs.port とも重ならないよう、アプリ側で確かめる
+        CREATE TABLE IF NOT EXISTS wg_extra_ports (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            config_id  INTEGER NOT NULL,
+            port       INTEGER NOT NULL UNIQUE,
+            dest_port  INTEGER NOT NULL DEFAULT 80,
+            proxy_mode TEXT    NOT NULL DEFAULT 'dnat',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS wg_extra_ports_config ON wg_extra_ports (config_id);
     ");
 
     // 既存DBへのカラム追加マイグレーション
@@ -91,6 +103,7 @@ function get_db(): PDO {
         'trial_hours'   => '24',
         'default_dest_port' => '80',
         'client_mtu'    => '1360',
+        'extra_ports_max' => '5',
         'default_proxy_mode' => 'dnat',
         'https_host'     => '',
         'https_cert'     => '',
@@ -241,6 +254,27 @@ function client_mtu(): ?int {
     return $s === '' ? null : (int)$s;
 }
 
+// ---- 追加ポートの数の上限 (1 トンネルあたり) ------------
+// 利用者が設定変更画面から足せる数。0 なら利用者は追加ポートを使えない
+// (管理者は管理画面から上限に関係なく足せる)
+const EXTRA_PORTS_LIMIT = 50;  // 管理画面で設定できる上限の最大
+
+function validate_extra_ports_max(mixed $n): string {
+    $s = trim((string)$n);
+    if (!ctype_digit($s) || (int)$s > EXTRA_PORTS_LIMIT) {
+        throw new InvalidArgumentException('追加ポートの上限は 0〜' . EXTRA_PORTS_LIMIT . ' で指定してください。');
+    }
+    return (string)(int)$s;
+}
+
+function extra_ports_max(): int {
+    try {
+        return (int)validate_extra_ports_max(get_setting('extra_ports_max'));
+    } catch (InvalidArgumentException $e) {
+        return 0;  // 不正な値が保存されていたら使えないことにする
+    }
+}
+
 // ---- 登録者の名前バリデーション ------------------------
 // 制御文字と連続する空白をまとめ、40 文字まで。$required なら空を拒否
 const OWNER_NAME_MAX = 40;
@@ -378,12 +412,31 @@ function get_listening_tcp_ports(): ?array {
 // 範囲チェック (validate_port) 通過後のポートに対し、
 // 既存サービスとの衝突・管理者による制限を検査する。
 // 削除時には呼ばない (衝突したポートの削除は常に可能にする)。
-function assert_port_allowed(int $port): void {
+// $extra: 追加ポートとして使うか (発行済みかどうかに関係なく、使われていれば拒否する)
+function assert_port_allowed(int $port, bool $extra = false): void {
+    $db = get_db();
+    $stmt = $db->prepare("SELECT COUNT(*) FROM wg_configs WHERE port = ?");
+    $stmt->execute([$port]);
+    $issued = (int)$stmt->fetchColumn() > 0;
+    $stmt = $db->prepare("SELECT COUNT(*) FROM wg_extra_ports WHERE port = ?");
+    $stmt->execute([$port]);
+    $is_extra = (int)$stmt->fetchColumn() > 0;
+
+    if ($extra && ($issued || $is_extra)) {
+        throw new InvalidArgumentException("ポート {$port} はすでに使われています。別のポートを指定してください。");
+    }
     // 発行済みポートの再発行は制限の対象外
     // (管理画面などからの操作を妨げない)
-    $stmt = get_db()->prepare("SELECT COUNT(*) FROM wg_configs WHERE port = ?");
-    $stmt->execute([$port]);
-    if ((int)$stmt->fetchColumn() > 0) return;
+    if ($issued) return;
+    // ほかのトンネルの追加ポートとして使われているポートは発行できない
+    if ($is_extra) {
+        throw new InvalidArgumentException("ポート {$port} はすでに使われています。別のポートを指定してください。");
+    }
+
+    // お試し用ポートは期限をトンネル (主ポート) ごとに持つため、追加ポートには使えない
+    if ($extra && trial_hours_for($port) !== null) {
+        throw new InvalidArgumentException("ポート {$port} はお試し用のため、追加ポートには使えません。");
+    }
 
     // 1. 許可リスト (設定時のみ): リスト外は拒否
     $allowed_spec = trim(get_setting('allowed_ports'));
